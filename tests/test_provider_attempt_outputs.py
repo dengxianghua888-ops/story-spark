@@ -182,3 +182,28 @@ def test_default_fallback_pipeline_preserves_live_or_publishes_deliberate_manual
     assert [a["provider"] for a in attempts] == ["codex", "openclaw", "claude", "manual-prompt-pack"]
     assert [a["status"] for a in attempts[:3]] == ["failed"] * 3
     assert attempts[-1]["status"] == ("success" if manual else "failed")
+
+
+@pytest.mark.parametrize("text", ["[]", "null", "42", '"not an envelope"'])
+def test_openclaw_non_object_json_falls_back_without_overwriting_manual(
+        tmp_path, monkeypatch, agent, text):
+    story, run, prompt = setup_dispatch(tmp_path)
+    canonical = run / "phase1.model.out"
+    canonical.write_text("DELIBERATE MANUAL RESPONSE", encoding="utf-8")
+    calls = fake_provider(agent, monkeypatch, "openclaw", exit_code=0, text=text)
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, "openclaw,manual-prompt-pack")
+    assert len(calls) == 1
+    first = data["attempts"][0]
+    assert first["status"] == "failed" and first["exit_code"] != 0
+    assert "JSON object" in first["failure_reason"]
+    assert Path(first["output_bundle"]).read_text(encoding="utf-8") == text
+    assert rc == 0 and data["model_or_command"] == "manual-existing-output"
+    assert canonical.read_text(encoding="utf-8") == "DELIBERATE MANUAL RESPONSE"
+
+
+def test_openclaw_object_json_still_uses_reply(tmp_path, monkeypatch, agent):
+    story, run, prompt = setup_dispatch(tmp_path)
+    fake_provider(agent, monkeypatch, "openclaw", exit_code=0, text='{"reply": "USABLE REPLY"}')
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, "openclaw,manual-prompt-pack")
+    assert rc == 0 and data["provider"] == "openclaw"
+    assert Path(data["output_bundle"]).read_text(encoding="utf-8") == "USABLE REPLY"

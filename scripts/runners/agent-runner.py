@@ -189,23 +189,33 @@ def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> 
     cmd = ["openclaw", "agent", "--local", "--json", "--timeout", "1800", "--message", prompt]
     completed = run(cmd, cwd=Path(args.run_dir).resolve())
     text = completed.stdout
+    invalid_envelope = False
     try:
         payload = json.loads(completed.stdout)
-        text = str(payload.get("reply") or payload.get("message") or payload.get("text") or completed.stdout)
+        if isinstance(payload, dict):
+            text = str(payload.get("reply") or payload.get("message") or payload.get("text") or completed.stdout)
+        else:
+            invalid_envelope = True
     except json.JSONDecodeError:
+        # Keep accepting plain-text output from older CLI integrations.
         pass
     output_bundle.write_text(text, encoding="utf-8")
-    ok = completed.returncode == 0 and text.strip()
+    ok = completed.returncode == 0 and bool(text.strip()) and not invalid_envelope
+    reason = ""
+    if invalid_envelope:
+        reason = "openclaw response is not a JSON object"
+    elif not ok:
+        reason = "openclaw returned no artifact bundle"
     data = result(
         args.phase,
         "agent",
         "openclaw",
         "success" if ok else "failed",
-        completed.returncode,
+        completed.returncode or (1 if invalid_envelope else 0),
         "openclaw agent --local",
         started,
         output_bundle,
-        "" if ok else "openclaw returned no artifact bundle",
+        reason,
     )
     return ok, data, completed.stdout + completed.stderr
 
