@@ -207,3 +207,34 @@ def test_openclaw_object_json_still_uses_reply(tmp_path, monkeypatch, agent):
     rc, data = dispatch(agent, monkeypatch, story, run, prompt, "openclaw,manual-prompt-pack")
     assert rc == 0 and data["provider"] == "openclaw"
     assert Path(data["output_bundle"]).read_text(encoding="utf-8") == "USABLE REPLY"
+
+
+@pytest.mark.parametrize("followup", [False, True])
+def test_openclaw_extracts_final_structured_bundle(tmp_path, monkeypatch, agent, followup):
+    story, run, prompt = setup_dispatch(tmp_path)
+    bundle = "<<<FILE:chapter.md>>>\nSynthetic chapter.\n<<<END>>>\n"
+    envelope = {"payloads": [{"text": bundle}], "meta": {"durationMs": 20}}
+    if followup:
+        envelope.update(
+            payloads=[{"text": "Waiting for delegated work"}],
+            meta={"yielded": True},
+            followUpPayloads=[{"mediaUrl": None}, {"text": bundle}],
+        )
+    fake_provider(agent, monkeypatch, "openclaw", exit_code=0, text=json.dumps(envelope))
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, "openclaw,manual-prompt-pack")
+    assert rc == 0 and data["provider"] == "openclaw"
+    assert Path(data["output_bundle"]).read_text(encoding="utf-8").strip() == bundle.strip()
+
+
+@pytest.mark.parametrize("envelope", [
+    {"payloads": [{"mediaUrl": None}]},
+    {"ok": False, "error": {"type": "cli_error"}, "reply": "Not a completed result"},
+    {"payloads": [{"text": "Waiting for delegated work"}], "meta": {"yielded": True}},
+])
+def test_openclaw_missing_final_text_falls_back(tmp_path, monkeypatch, agent, envelope):
+    story, run, prompt = setup_dispatch(tmp_path)
+    fake_provider(agent, monkeypatch, "openclaw", exit_code=0, text=json.dumps(envelope))
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, "openclaw,manual-prompt-pack")
+    assert rc == 24 and data["provider"] == "manual-prompt-pack"
+    assert data["attempts"][0]["status"] == "failed"
+    assert data["attempts"][0]["exit_code"] != 0

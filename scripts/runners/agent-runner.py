@@ -181,6 +181,28 @@ def run_claude(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tu
     return ok, data, completed.stdout + completed.stderr
 
 
+def openclaw_reply(payload: Dict[str, object]) -> str:
+    """Extract terminal local CLI text without treating diagnostic JSON as an artifact."""
+    if payload.get("ok") is False:
+        return ""
+    meta = payload.get("meta")
+    yielded = isinstance(meta, dict) and meta.get("yielded") is True
+    if yielded or "followUpPayloads" in payload or "payloads" in payload:
+        field = "followUpPayloads" if yielded or "followUpPayloads" in payload else "payloads"
+        parts = payload.get(field)
+        if not isinstance(parts, list):
+            return ""
+        return "\n".join(
+            part["text"] for part in parts
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip()
+        )
+    for field in ("reply", "message", "text"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tuple[bool, Dict[str, object], str]:
     started = time.time()
     if not shutil.which("openclaw"):
@@ -193,14 +215,14 @@ def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> 
     try:
         payload = json.loads(completed.stdout)
         if isinstance(payload, dict):
-            text = str(payload.get("reply") or payload.get("message") or payload.get("text") or completed.stdout)
+            text = openclaw_reply(payload)
         else:
             invalid_envelope = True
     except json.JSONDecodeError:
         # Keep accepting plain-text output from older CLI integrations.
         pass
-    output_bundle.write_text(text, encoding="utf-8")
     ok = completed.returncode == 0 and bool(text.strip()) and not invalid_envelope
+    output_bundle.write_text(text if ok else completed.stdout, encoding="utf-8")
     reason = ""
     if invalid_envelope:
         reason = "openclaw response is not a JSON object"
@@ -211,7 +233,7 @@ def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> 
         "agent",
         "openclaw",
         "success" if ok else "failed",
-        completed.returncode or (1 if invalid_envelope else 0),
+        completed.returncode or (0 if ok else 1),
         "openclaw agent --local",
         started,
         output_bundle,
