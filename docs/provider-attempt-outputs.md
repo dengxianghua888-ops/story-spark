@@ -13,7 +13,10 @@ that attempt. Failed responses remain available for diagnostics, but cannot
 supply or replace the canonical manual input. Repeated providers also receive
 distinct destinations. Successful results identify their own response path;
 the pipeline still applies its existing parse, source, approval and quality
-gates before publishing. Manual/mock runners retain their existing behavior.
+gates before publishing. Manual/mock runners retain their existing behavior. An automatic subprocess
+timeout records a failed attempt (exit 124) and continues the configured
+fallback order. The timeout diagnostic excludes command arguments and partial
+output, which could contain the prompt or an unfinished response.
 
 A pre-existing canonical manual bundle remains usable under the pipeline's
 existing input-snapshot checks. This is not authentication of who wrote a file,

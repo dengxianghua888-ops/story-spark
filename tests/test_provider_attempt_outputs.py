@@ -238,3 +238,48 @@ def test_openclaw_missing_final_text_falls_back(tmp_path, monkeypatch, agent, en
     assert rc == 24 and data["provider"] == "manual-prompt-pack"
     assert data["attempts"][0]["status"] == "failed"
     assert data["attempts"][0]["exit_code"] != 0
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_automatic_timeout_records_failure_and_continues_manual(
+        tmp_path, monkeypatch, agent, manual):
+    story, run, prompt = setup_dispatch(tmp_path)
+    canonical = run / "phase1.model.out"
+    if manual:
+        canonical.write_text("DELIBERATE MANUAL RESPONSE", encoding="utf-8")
+    calls = []
+    real_run = agent.run
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/synthetic/" + name if name == "openclaw" else None)
+
+    def run_command(cmd, **kwargs):
+        calls.append(cmd[0])
+        if cmd[0] == "openclaw":
+            raise subprocess.TimeoutExpired(cmd, 1800, output=b"SYNTHETIC PARTIAL OUTPUT")
+        assert Path(cmd[1]).name == "manual-prompt-pack-runner.py"
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(agent, "run", run_command)
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, "openclaw,manual-prompt-pack")
+    assert calls == ["openclaw", sys.executable]
+    timeout, fallback = data["attempts"]
+    assert timeout["status"] == "failed" and timeout["exit_code"] == 124
+    assert "timed out" in timeout["failure_reason"]
+    attempt_output = Path(timeout["output_bundle"])
+    assert attempt_output.parent.parent == run and attempt_output != canonical
+    assert not attempt_output.exists()
+    sentinel = run / "phase1.openclaw.provider.sentinel.log"
+    started, ended = map(json.loads, sentinel.read_text(encoding="utf-8").splitlines())
+    assert started["status"] == "started" and ended["status"] == "ended"
+    assert ended["ok"] is False and ended["exit_code"] == 124
+    diagnostics = (
+        json.dumps(data) + sentinel.read_text(encoding="utf-8")
+        + (run / "phase1.openclaw.provider.log").read_text(encoding="utf-8")
+    )
+    assert "SYNTHETIC PROMPT" not in diagnostics and "SYNTHETIC PARTIAL OUTPUT" not in diagnostics
+    if manual:
+        assert rc == 0 and fallback["status"] == "success"
+        assert canonical.read_text(encoding="utf-8") == "DELIBERATE MANUAL RESPONSE"
+    else:
+        assert rc == 24 and fallback["status"] == "failed"
+        assert not canonical.exists()
+        assert (run / "manual-prompt-pack/phase1.todo.md").is_file()

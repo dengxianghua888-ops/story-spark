@@ -313,7 +313,15 @@ def main() -> int:
                 data = result(args.phase, "agent", provider, "failed", 10, provider, time.time(), output_bundle, "unknown provider")
                 ok, log = False, ""
             else:
-                ok, data, log = runner(attempt_args, prompt, attempt_output)
+                try:
+                    ok, data, log = runner(attempt_args, prompt, attempt_output)
+                except subprocess.TimeoutExpired:
+                    # The exception can embed the prompt (argv) and unfinished output.
+                    # Record only a stable diagnostic; never promote a partial response.
+                    log = f"{provider} process timed out"
+                    data = result(args.phase, "agent", provider, "failed", 124, provider,
+                                  provider_started, attempt_output, log)
+                    ok = False
         attempts.append(data)
         (run_dir / f"phase{args.phase}.{provider}.provider.log").write_text(log, encoding="utf-8")
         append_provider_sentinel(
