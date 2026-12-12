@@ -16,7 +16,10 @@ the pipeline still applies its existing parse, source, approval and quality
 gates before publishing. Manual/mock runners retain their existing behavior. An automatic subprocess
 timeout records a failed attempt (exit 124) and continues the configured
 fallback order. The timeout diagnostic excludes command arguments and partial
-output, which could contain the prompt or an unfinished response.
+output, which could contain the prompt or an unfinished response. Invalid UTF-8
+in an automatic response or its process output records exit 65 and continues
+the same fallback order without attempting to publish a replacement-decoded
+response.
 
 A pre-existing canonical manual bundle remains usable under the pipeline's
 existing input-snapshot checks. This is not authentication of who wrote a file,

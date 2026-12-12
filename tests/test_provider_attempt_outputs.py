@@ -283,3 +283,36 @@ def test_automatic_timeout_records_failure_and_continues_manual(
         assert rc == 24 and fallback["status"] == "failed"
         assert not canonical.exists()
         assert (run / "manual-prompt-pack/phase1.todo.md").is_file()
+
+
+@pytest.mark.parametrize("provider", ["codex", "openclaw"])
+def test_bad_provider_encoding_continues_to_manual(
+        tmp_path, monkeypatch, agent, provider):
+    story, run, prompt = setup_dispatch(tmp_path)
+    manual = run / "phase1.model.out"
+    manual.write_text("DELIBERATE MANUAL RESPONSE", encoding="utf-8")
+    real_run = agent.run
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/synthetic/" + name)
+
+    def dispatch_process(cmd, **kwargs):
+        if cmd[0] == "openclaw":
+            return real_run([sys.executable, "-c",
+                             "import sys; sys.stdout.buffer.write(b'SYNTHETIC PARTIAL\\xff')"],
+                            cwd=kwargs["cwd"])
+        if cmd[0] == "codex":
+            destination = Path(cmd[cmd.index("--output-last-message") + 1])
+            destination.write_bytes(b"SYNTHETIC PARTIAL\xff")
+            return subprocess.CompletedProcess(cmd, 0, "not a replacement bundle", "")
+        assert Path(cmd[1]).name == "manual-prompt-pack-runner.py"
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(agent, "run", dispatch_process)
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt,
+                        provider + ",manual-prompt-pack")
+    assert rc == 0 and data["model_or_command"] == "manual-existing-output"
+    first = data["attempts"][0]
+    assert first["status"] == "failed" and first["exit_code"] != 0
+    assert "UTF-8" in first["failure_reason"]
+    assert "SYNTHETIC PARTIAL" not in (run / f"phase1.{provider}.provider.log").read_text()
+    assert not Path(first["output_bundle"]).exists()
+    assert manual.read_text(encoding="utf-8") == "DELIBERATE MANUAL RESPONSE"

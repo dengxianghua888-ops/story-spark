@@ -21,7 +21,7 @@ from source_policy import SourceAccessDenied, require_source_access  # noqa: E40
 
 
 def run(args: List[str], prompt: str | None = None, timeout: int = 1800, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, cwd=cwd or Path.cwd(), input=prompt, text=True, capture_output=True, timeout=timeout)
+    return subprocess.run(args, cwd=cwd or Path.cwd(), input=prompt, encoding="utf-8", capture_output=True, timeout=timeout)
 
 
 def append_provider_sentinel(run_dir: Path, phase: int, provider: str, status: str, **extra: object) -> None:
@@ -320,6 +320,12 @@ def main() -> int:
                     # Record only a stable diagnostic; never promote a partial response.
                     log = f"{provider} process timed out"
                     data = result(args.phase, "agent", provider, "failed", 124, provider,
+                                  provider_started, attempt_output, log)
+                    ok = False
+                except UnicodeDecodeError:
+                    # Do not salvage or expose undecodable provider output.
+                    log = f"{provider} returned invalid UTF-8 output"
+                    data = result(args.phase, "agent", provider, "failed", 65, provider,
                                   provider_started, attempt_output, log)
                     ok = False
         attempts.append(data)
