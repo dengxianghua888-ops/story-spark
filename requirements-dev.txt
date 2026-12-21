@@ -1,4 +1,4 @@
 # Exact pins keep CI reproducible; Dependabot (.github/dependabot.yml) proposes upgrades.
-PyYAML==6.0.4
+PyYAML==6.0.5
 pytest==9.2.0
 ruff==0.17.6
