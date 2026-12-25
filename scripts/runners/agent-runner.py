@@ -140,7 +140,7 @@ def run_codex(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tup
     completed = run(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
     text = last_message.read_text(encoding="utf-8") if last_message.exists() else completed.stdout
     output_bundle.write_text(text, encoding="utf-8")
-    ok = completed.returncode == 0 and output_bundle.read_text(encoding="utf-8").strip()
+    ok = completed.returncode == 0 and bool(output_bundle.read_text(encoding="utf-8").strip())
     data = result(
         args.phase,
         "agent",
@@ -166,7 +166,7 @@ def run_claude(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tu
         cmd.extend(["--model", args.model])
     completed = run(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
     output_bundle.write_text(completed.stdout, encoding="utf-8")
-    ok = completed.returncode == 0 and completed.stdout.strip()
+    ok = completed.returncode == 0 and bool(completed.stdout.strip())
     data = result(
         args.phase,
         "agent",

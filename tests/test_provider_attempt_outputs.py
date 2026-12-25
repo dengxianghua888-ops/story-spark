@@ -76,8 +76,11 @@ def test_failed_response_cannot_supply_or_overwrite_manual_input(
     assert attempt_output.parent.parent == run
     assert attempt_output != canonical
     assert attempt_output.read_text(encoding="utf-8") == text
-    started = json.loads((run / f"phase1.{provider}.provider.sentinel.log").read_text().splitlines()[0])
+    started, ended = map(
+        json.loads, (run / f"phase1.{provider}.provider.sentinel.log").read_text().splitlines()
+    )
     assert started["output_bundle"] == str(attempt_output)
+    assert ended["ok"] is False
     if manual:
         assert rc == 0 and data["status"] == "success"
         assert canonical.read_text(encoding="utf-8") == manual_text
@@ -99,8 +102,11 @@ def test_success_returns_its_own_output_without_changing_manual_input(tmp_path, 
     assert Path(data["output_bundle"]).read_text(encoding="utf-8") == "FRESH SUCCESS"
     assert canonical.read_text(encoding="utf-8") == "MANUAL INPUT"
     assert len(data["attempts"]) == 1
-    started = json.loads((run / f"phase1.{provider}.provider.sentinel.log").read_text().splitlines()[0])
+    started, ended = map(
+        json.loads, (run / f"phase1.{provider}.provider.sentinel.log").read_text().splitlines()
+    )
     assert started["output_bundle"] == data["output_bundle"]
+    assert ended["ok"] is True
 
 
 def test_repeated_codex_attempt_cannot_reuse_failed_last_message(tmp_path, monkeypatch, agent):
