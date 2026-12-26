@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -20,7 +22,28 @@ from source_policy import SourceAccessDenied, require_source_access  # noqa: E40
 
 
 def run(args: List[str], prompt: str | None = None, timeout: int = 1800, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, cwd=cwd or Path.cwd(), input=prompt, text=True, capture_output=True, timeout=timeout)
+    return subprocess.run(args, cwd=cwd or Path.cwd(), input=prompt, encoding="utf-8", capture_output=True, timeout=timeout)
+
+
+class ProviderLaunchError(Exception):
+    def __init__(self, exit_code: int) -> None:
+        super().__init__("provider process could not be launched")
+        self.exit_code = exit_code
+
+
+def run_automatic(args: List[str], prompt: str | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Recover only unavailable/executable launch errors, not artifact I/O."""
+    try:
+        return run(args, prompt=prompt, cwd=cwd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            exit_code = 127
+        elif exc.errno in (errno.EACCES, errno.EPERM, errno.ENOEXEC, errno.ENOTDIR):
+            exit_code = 126
+        else:
+            raise
+        # The operating system's exception text can contain command paths.
+        raise ProviderLaunchError(exit_code) from None
 
 
 def append_provider_sentinel(run_dir: Path, phase: int, provider: str, status: str, **extra: object) -> None:
@@ -136,10 +159,10 @@ def run_codex(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tup
     if reasoning_effort:
         codex_options.extend(["-c", f"model_reasoning_effort={json.dumps(reasoning_effort)}"])
     cmd[2:2] = codex_options
-    completed = run(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
+    completed = run_automatic(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
     text = last_message.read_text(encoding="utf-8") if last_message.exists() else completed.stdout
     output_bundle.write_text(text, encoding="utf-8")
-    ok = completed.returncode == 0 and output_bundle.read_text(encoding="utf-8").strip()
+    ok = completed.returncode == 0 and bool(output_bundle.read_text(encoding="utf-8").strip())
     data = result(
         args.phase,
         "agent",
@@ -163,9 +186,9 @@ def run_claude(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tu
            "--tools", "", "--disallowedTools", "mcp__*"]
     if args.model:
         cmd.extend(["--model", args.model])
-    completed = run(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
+    completed = run_automatic(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
     output_bundle.write_text(completed.stdout, encoding="utf-8")
-    ok = completed.returncode == 0 and completed.stdout.strip()
+    ok = completed.returncode == 0 and bool(completed.stdout.strip())
     data = result(
         args.phase,
         "agent",
@@ -180,31 +203,63 @@ def run_claude(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tu
     return ok, data, completed.stdout + completed.stderr
 
 
+def openclaw_reply(payload: Dict[str, object]) -> str:
+    """Extract terminal local CLI text without treating diagnostic JSON as an artifact."""
+    if payload.get("ok") is False:
+        return ""
+    meta = payload.get("meta")
+    yielded = isinstance(meta, dict) and meta.get("yielded") is True
+    if yielded or "followUpPayloads" in payload or "payloads" in payload:
+        field = "followUpPayloads" if yielded or "followUpPayloads" in payload else "payloads"
+        parts = payload.get(field)
+        if not isinstance(parts, list):
+            return ""
+        return "\n".join(
+            part["text"] for part in parts
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip()
+        )
+    for field in ("reply", "message", "text"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tuple[bool, Dict[str, object], str]:
     started = time.time()
     if not shutil.which("openclaw"):
         data = result(args.phase, "agent", "openclaw", "failed", 127, "openclaw agent", started, output_bundle, "openclaw CLI not found")
         return False, data, ""
     cmd = ["openclaw", "agent", "--local", "--json", "--timeout", "1800", "--message", prompt]
-    completed = run(cmd, cwd=Path(args.run_dir).resolve())
+    completed = run_automatic(cmd, cwd=Path(args.run_dir).resolve())
     text = completed.stdout
+    invalid_envelope = False
     try:
         payload = json.loads(completed.stdout)
-        text = str(payload.get("reply") or payload.get("message") or payload.get("text") or completed.stdout)
+        if isinstance(payload, dict):
+            text = openclaw_reply(payload)
+        else:
+            invalid_envelope = True
     except json.JSONDecodeError:
+        # Keep accepting plain-text output from older CLI integrations.
         pass
-    output_bundle.write_text(text, encoding="utf-8")
-    ok = completed.returncode == 0 and text.strip()
+    ok = completed.returncode == 0 and bool(text.strip()) and not invalid_envelope
+    output_bundle.write_text(text if ok else completed.stdout, encoding="utf-8")
+    reason = ""
+    if invalid_envelope:
+        reason = "openclaw response is not a JSON object"
+    elif not ok:
+        reason = "openclaw returned no artifact bundle"
     data = result(
         args.phase,
         "agent",
         "openclaw",
         "success" if ok else "failed",
-        completed.returncode,
+        completed.returncode or (0 if ok else 1),
         "openclaw agent --local",
         started,
         output_bundle,
-        "" if ok else "openclaw returned no artifact bundle",
+        reason,
     )
     return ok, data, completed.stdout + completed.stderr
 
@@ -260,7 +315,16 @@ def main() -> int:
                 last_data = data
                 break
         provider_started = time.time()
-        append_provider_sentinel(run_dir, args.phase, provider, "started", output_bundle=str(output_bundle))
+        attempt_args, attempt_output = args, output_bundle
+        if provider in PROVIDERS:
+            # A failed automatic response must not become a manual submission.
+            # Isolate every attempt, including repeated providers in one dispatch.
+            attempt_dir = Path(tempfile.mkdtemp(
+                prefix=f"phase{args.phase}.{provider}-", dir=run_dir.resolve()))
+            attempt_args = argparse.Namespace(**vars(args))
+            attempt_args.run_dir = str(attempt_dir)
+            attempt_output = attempt_dir / output_bundle.name
+        append_provider_sentinel(run_dir, args.phase, provider, "started", output_bundle=str(attempt_output))
         if provider == "mock":
             ok, data, log = run_mock(args, output_bundle)
         elif provider == "manual-prompt-pack":
@@ -271,7 +335,26 @@ def main() -> int:
                 data = result(args.phase, "agent", provider, "failed", 10, provider, time.time(), output_bundle, "unknown provider")
                 ok, log = False, ""
             else:
-                ok, data, log = runner(args, prompt, output_bundle)
+                try:
+                    ok, data, log = runner(attempt_args, prompt, attempt_output)
+                except ProviderLaunchError as exc:
+                    log = f"{provider} process could not be launched"
+                    data = result(args.phase, "agent", provider, "failed", exc.exit_code,
+                                  provider, provider_started, attempt_output, log)
+                    ok = False
+                except subprocess.TimeoutExpired:
+                    # The exception can embed the prompt (argv) and unfinished output.
+                    # Record only a stable diagnostic; never promote a partial response.
+                    log = f"{provider} process timed out"
+                    data = result(args.phase, "agent", provider, "failed", 124, provider,
+                                  provider_started, attempt_output, log)
+                    ok = False
+                except UnicodeDecodeError:
+                    # Do not salvage or expose undecodable provider output.
+                    log = f"{provider} returned invalid UTF-8 output"
+                    data = result(args.phase, "agent", provider, "failed", 65, provider,
+                                  provider_started, attempt_output, log)
+                    ok = False
         attempts.append(data)
         (run_dir / f"phase{args.phase}.{provider}.provider.log").write_text(log, encoding="utf-8")
         append_provider_sentinel(
