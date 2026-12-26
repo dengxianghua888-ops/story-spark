@@ -19,7 +19,11 @@ fallback order. The timeout diagnostic excludes command arguments and partial
 output, which could contain the prompt or an unfinished response. Invalid UTF-8
 in an automatic response or its process output records exit 65 and continues
 the same fallback order without attempting to publish a replacement-decoded
-response.
+response. If an executable disappears or cannot be launched after the CLI
+availability check, the attempt records exit 127 (missing) or 126 (cannot
+execute) and the configured fallback continues. The diagnostic excludes the
+operating-system exception text. Other process I/O errors and artifact read or
+write failures still surface normally rather than becoming provider failures.
 
 A pre-existing canonical manual bundle remains usable under the pipeline's
 existing input-snapshot checks. This is not authentication of who wrote a file,
@@ -42,6 +46,11 @@ return code. Its `tempfile.mkdtemp` creates an actual unique directory rather
 than merely suggesting a name. This patch applies that standard-library
 isolation pattern; no upstream code or dependency was copied. Directories are
 retained, consistent with this repository's existing diagnostic retention.
+The MIT-licensed pip project also maps process-launch exceptions to command
+errors; this runner preserves its own fallback order with a sanitized reason
+rather than exposing the original exception.
 
 - https://docs.python.org/3.12/library/subprocess.html#subprocess.CompletedProcess
+- https://docs.python.org/3.12/library/subprocess.html#exceptions
 - https://docs.python.org/3.12/library/tempfile.html#tempfile.mkdtemp
+- https://github.com/pypa/pip/blob/4a58567566995695d5b3ca5c7699316cc92a30c0/src/pip/_internal/cli/main_parser.py#L110-L115

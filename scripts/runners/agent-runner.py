@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
@@ -22,6 +23,27 @@ from source_policy import SourceAccessDenied, require_source_access  # noqa: E40
 
 def run(args: List[str], prompt: str | None = None, timeout: int = 1800, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, cwd=cwd or Path.cwd(), input=prompt, encoding="utf-8", capture_output=True, timeout=timeout)
+
+
+class ProviderLaunchError(Exception):
+    def __init__(self, exit_code: int) -> None:
+        super().__init__("provider process could not be launched")
+        self.exit_code = exit_code
+
+
+def run_automatic(args: List[str], prompt: str | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Recover only unavailable/executable launch errors, not artifact I/O."""
+    try:
+        return run(args, prompt=prompt, cwd=cwd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            exit_code = 127
+        elif exc.errno in (errno.EACCES, errno.EPERM, errno.ENOEXEC, errno.ENOTDIR):
+            exit_code = 126
+        else:
+            raise
+        # The operating system's exception text can contain command paths.
+        raise ProviderLaunchError(exit_code) from None
 
 
 def append_provider_sentinel(run_dir: Path, phase: int, provider: str, status: str, **extra: object) -> None:
@@ -137,7 +159,7 @@ def run_codex(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tup
     if reasoning_effort:
         codex_options.extend(["-c", f"model_reasoning_effort={json.dumps(reasoning_effort)}"])
     cmd[2:2] = codex_options
-    completed = run(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
+    completed = run_automatic(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
     text = last_message.read_text(encoding="utf-8") if last_message.exists() else completed.stdout
     output_bundle.write_text(text, encoding="utf-8")
     ok = completed.returncode == 0 and bool(output_bundle.read_text(encoding="utf-8").strip())
@@ -164,7 +186,7 @@ def run_claude(args: argparse.Namespace, prompt: str, output_bundle: Path) -> Tu
            "--tools", "", "--disallowedTools", "mcp__*"]
     if args.model:
         cmd.extend(["--model", args.model])
-    completed = run(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
+    completed = run_automatic(cmd, prompt=prompt, cwd=Path(args.run_dir).resolve())
     output_bundle.write_text(completed.stdout, encoding="utf-8")
     ok = completed.returncode == 0 and bool(completed.stdout.strip())
     data = result(
@@ -209,7 +231,7 @@ def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> 
         data = result(args.phase, "agent", "openclaw", "failed", 127, "openclaw agent", started, output_bundle, "openclaw CLI not found")
         return False, data, ""
     cmd = ["openclaw", "agent", "--local", "--json", "--timeout", "1800", "--message", prompt]
-    completed = run(cmd, cwd=Path(args.run_dir).resolve())
+    completed = run_automatic(cmd, cwd=Path(args.run_dir).resolve())
     text = completed.stdout
     invalid_envelope = False
     try:
@@ -315,6 +337,11 @@ def main() -> int:
             else:
                 try:
                     ok, data, log = runner(attempt_args, prompt, attempt_output)
+                except ProviderLaunchError as exc:
+                    log = f"{provider} process could not be launched"
+                    data = result(args.phase, "agent", provider, "failed", exc.exit_code,
+                                  provider, provider_started, attempt_output, log)
+                    ok = False
                 except subprocess.TimeoutExpired:
                     # The exception can embed the prompt (argv) and unfinished output.
                     # Record only a stable diagnostic; never promote a partial response.

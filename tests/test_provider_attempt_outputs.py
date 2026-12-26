@@ -322,3 +322,70 @@ def test_bad_provider_encoding_continues_to_manual(
     assert "SYNTHETIC PARTIAL" not in (run / f"phase1.{provider}.provider.log").read_text()
     assert not Path(first["output_bundle"]).exists()
     assert manual.read_text(encoding="utf-8") == "DELIBERATE MANUAL RESPONSE"
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude", "openclaw"])
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("failure,expected_code", [
+    ("missing-interpreter", 127), ("not-executable", 126), ("bad-format", 126),
+])
+def test_automatic_launch_failure_continues_manual(
+        tmp_path, monkeypatch, agent, provider, manual, failure, expected_code):
+    story, run, prompt = setup_dispatch(tmp_path)
+    canonical = run / "phase1.model.out"
+    if manual:
+        canonical.write_text("DELIBERATE MANUAL RESPONSE", encoding="utf-8")
+    binary = tmp_path / provider
+    if failure == "missing-interpreter":
+        binary.write_text("#!" + str(tmp_path / "missing-interpreter") + "\n", encoding="utf-8")
+    else:
+        binary.write_text("SYNTHETIC INVALID EXECUTABLE", encoding="utf-8")
+    binary.chmod(0o600 if failure == "not-executable" else 0o700)
+    # An earlier availability check can succeed even when execution later fails.
+    monkeypatch.setattr(agent.shutil, "which", lambda name: str(binary))
+    real_run = agent.run
+    calls = []
+
+    def run_command(cmd, **kwargs):
+        calls.append(cmd[0])
+        if cmd[0] == provider:
+            return real_run([str(binary), *cmd[1:]], **kwargs)
+        assert Path(cmd[1]).name == "manual-prompt-pack-runner.py"
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(agent, "run", run_command)
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, provider + ",manual-prompt-pack")
+    assert calls == [provider, sys.executable]
+    failed, fallback = data["attempts"]
+    assert failed["status"] == "failed" and failed["exit_code"] == expected_code
+    assert "could not be launched" in failed["failure_reason"]
+    assert not Path(failed["output_bundle"]).exists()
+    sentinel = run / f"phase1.{provider}.provider.sentinel.log"
+    started, ended = map(json.loads, sentinel.read_text(encoding="utf-8").splitlines())
+    assert started["status"] == "started" and ended["status"] == "ended"
+    assert ended["ok"] is False and ended["exit_code"] == expected_code
+    diagnostics = json.dumps(data) + (run / f"phase1.{provider}.provider.log").read_text()
+    assert "SYNTHETIC PROMPT" not in diagnostics and str(binary) not in diagnostics
+    if manual:
+        assert rc == 0 and fallback["status"] == "success"
+        assert canonical.read_text(encoding="utf-8") == "DELIBERATE MANUAL RESPONSE"
+    else:
+        assert rc == 24 and fallback["status"] == "failed"
+        assert not canonical.exists()
+        assert (run / "manual-prompt-pack/phase1.todo.md").is_file()
+
+
+def test_automatic_artifact_io_error_does_not_fall_back(tmp_path, monkeypatch, agent):
+    story, run, prompt = setup_dispatch(tmp_path)
+    fake_provider(agent, monkeypatch, "claude", exit_code=0, text="VALID RESPONSE")
+    real_write = Path.write_text
+
+    def write_text(path, *args, **kwargs):
+        if path.name == "phase1.model.out":
+            raise PermissionError(13, "synthetic artifact write failure")
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    with pytest.raises(PermissionError):
+        dispatch(agent, monkeypatch, story, run, prompt, "claude,manual-prompt-pack")
+    assert not (run / "manual-prompt-pack").exists()
