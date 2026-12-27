@@ -389,3 +389,47 @@ def test_automatic_artifact_io_error_does_not_fall_back(tmp_path, monkeypatch, a
     with pytest.raises(PermissionError):
         dispatch(agent, monkeypatch, story, run, prompt, "claude,manual-prompt-pack")
     assert not (run / "manual-prompt-pack").exists()
+
+
+@pytest.mark.parametrize("raw", [
+    "{", "[]", "null", "42", '"DO_NOT_ECHO"',
+    '{"1": false}', '{"1": 42}', '{"1": ["codex"]}', '{"1": {}}',
+])
+def test_invalid_role_provider_map_blocks_dispatch(tmp_path, monkeypatch, agent, raw):
+    story, run, prompt = setup_dispatch(tmp_path)
+    monkeypatch.delenv("STORYFORGE_AGENT_PROVIDER_PHASE_1", raising=False)
+    monkeypatch.setenv("STORYFORGE_AGENT_ROLE_PROVIDER_MAP", raw)
+    monkeypatch.setenv("STORYFORGE_AGENT_PROVIDER_PRIORITY", "codex,manual-prompt-pack")
+    monkeypatch.setattr(agent, "run", lambda *a, **kw: pytest.fail("subprocess called"))
+    monkeypatch.setattr(agent, "require_source_access", lambda *a, **kw: pytest.fail("provider selected"))
+    rc, data = dispatch(agent, monkeypatch, story, run, prompt, "")
+    assert rc == 20 and data["status"] == "failed" and data["exit_code"] == 20
+    assert data["attempts"] == [] and data["selected_providers"] == []
+    assert "provider map" in data["failure_reason"]
+    assert "DO_NOT_ECHO" not in json.dumps(data)
+    assert list(run.iterdir()) == [prompt]
+
+
+@pytest.mark.parametrize("providers,phase_override,role_map,priority,expected", [
+    ("", "", "", "", "codex,openclaw,claude,manual-prompt-pack"),
+    ("", "", "{}", "", "codex,openclaw,claude,manual-prompt-pack"),
+    ("", "", '{"2":"claude"}', "", "codex,openclaw,claude,manual-prompt-pack"),
+    ("", "", '{"1":null}', "", "codex,openclaw,claude,manual-prompt-pack"),
+    ("", "", '{"1":""}', "manual-prompt-pack", "manual-prompt-pack"),
+    ("", "", '{"1":"claude, manual-prompt-pack"}', "", "claude,manual-prompt-pack"),
+    ("", "openclaw", "[]", "", "openclaw"),
+    ("codex", "openclaw", "{", "", "codex"),
+    ("manual-prompt-pack", "", "null", "", "manual-prompt-pack"),
+    ("  ", "", "[]", "", ""),
+])
+def test_provider_selection_preserves_compatible_overrides(
+        monkeypatch, agent, providers, phase_override, role_map, priority, expected):
+    for name, value in [
+        ("STORYFORGE_AGENT_PROVIDER_PHASE_1", phase_override),
+        ("STORYFORGE_AGENT_ROLE_PROVIDER_MAP", role_map),
+        ("STORYFORGE_AGENT_PROVIDER_PRIORITY", priority),
+    ]:
+        monkeypatch.delenv(name, raising=False)
+        if value:
+            monkeypatch.setenv(name, value)
+    assert agent.provider_list(providers, 1) == (expected.split(",") if expected else [])

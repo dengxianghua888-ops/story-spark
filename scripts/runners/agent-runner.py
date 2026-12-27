@@ -266,6 +266,10 @@ def run_openclaw(args: argparse.Namespace, prompt: str, output_bundle: Path) -> 
 
 PROVIDERS = {"codex": run_codex, "openclaw": run_openclaw, "claude": run_claude}
 
+class ProviderConfigurationError(ValueError):
+    """An explicit provider map could not be resolved safely."""
+
+
 def provider_list(value: str, phase: int) -> List[str]:
     raw = value
     if not raw:
@@ -275,9 +279,14 @@ def provider_list(value: str, phase: int) -> List[str]:
         if mapping_raw:
             try:
                 mapping = json.loads(mapping_raw)
-                raw = str(mapping.get(str(phase)) or mapping.get(phase) or "")
             except json.JSONDecodeError:
-                raw = ""
+                raise ProviderConfigurationError("agent role provider map is invalid JSON") from None
+            if not isinstance(mapping, dict):
+                raise ProviderConfigurationError("agent role provider map must be a JSON object")
+            configured = mapping.get(str(phase))
+            if configured is not None and not isinstance(configured, str):
+                raise ProviderConfigurationError("agent role provider map phase must be a string or null")
+            raw = configured or ""
     if not raw:
         raw = os.environ.get("STORYFORGE_AGENT_PROVIDER_PRIORITY", "codex,openclaw,claude,manual-prompt-pack")
     return [item.strip() for item in raw.split(",") if item.strip()]
@@ -300,7 +309,15 @@ def main() -> int:
     output_bundle = run_dir / f"phase{args.phase}.model.out"
     attempts = []
     last_data: Dict[str, object] | None = None
-    selected_providers = provider_list(args.providers, args.phase)
+    try:
+        selected_providers = provider_list(args.providers, args.phase)
+    except ProviderConfigurationError as exc:
+        output = result(args.phase, "agent", "", "failed", 20, "agent",
+                        time.time(), output_bundle, str(exc))
+        output["attempts"] = []
+        output["selected_providers"] = []
+        print(json.dumps(output, ensure_ascii=False))
+        return 20
     for provider in selected_providers:
         if provider in PROVIDERS:
             try:
